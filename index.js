@@ -19,13 +19,22 @@ const rawMongoURI = process.env.MONGO_URI;
 const API_SECRET = process.env.API_SECRET_KEY || "Emily_Crypto_Secure_2026_KIU";
 const JWT_SECRET = "Emily_Crypto_SaaS_Token_2026";
 
-// Email Setup
+// Email Setup (same SMTP vars as the Python backend, with Gmail fallback)
+const EMAIL_USER = process.env.EMAIL_USER || process.env.MAIL_USERNAME || "";
+const EMAIL_PASS = process.env.EMAIL_PASS || process.env.MAIL_PASSWORD || "";
+const EMAIL_SERVER = process.env.MAIL_SERVER || "smtp.gmail.com";
+const EMAIL_PORT = parseInt(process.env.MAIL_PORT || "587", 10);
+const EMAIL_FROM = process.env.MAIL_FROM || process.env.EMAIL_FROM || EMAIL_USER;
+
 const transporter = nodemailer.createTransport({
-    service: 'gmail',
-    auth: {
-        user: process.env.EMAIL_USER, 
-        pass: process.env.EMAIL_PASS  
-    }
+    service: EMAIL_SERVER === "smtp.gmail.com" ? "gmail" : undefined,
+    host: EMAIL_SERVER,
+    port: EMAIL_PORT,
+    secure: process.env.MAIL_SSL_TLS === "true" || EMAIL_PORT === 465,
+    auth: { user: EMAIL_USER, pass: EMAIL_PASS },
+    connectionTimeout: 15000,
+    greetingTimeout: 15000,
+    socketTimeout: 20000
 });
 
 // Check Mongo
@@ -74,6 +83,7 @@ app.use((req, res, next) => {
         '/api/auth/register', 
         '/api/auth/send-otp', 
         '/api/auth/verify-otp', 
+        '/api/auth/reset-password',
         '/status'
     ];
     
@@ -96,6 +106,11 @@ app.post('/api/auth/send-otp', async (req, res) => {
         const { email } = req.body;
         if (!email) return res.status(400).json({ message: "Email required" });
 
+        if (!EMAIL_USER || !EMAIL_PASS) {
+            console.warn("SMTP credentials missing — cannot send email.");
+            return res.status(500).json({ success: false, error: "SMTP credentials not configured on server" });
+        }
+
         const otp = Math.floor(100000 + Math.random() * 900000).toString();
         const db = mongoose.connection.db;
 
@@ -107,12 +122,12 @@ app.post('/api/auth/send-otp', async (req, res) => {
         );
 
         const mailOptions = {
-            from: `"UC-Suite Security" <${process.env.EMAIL_USER}>`,
+            from: `"UC-Suite Security" <${EMAIL_USER}>`,
             to: email,
-            subject: '🔐 Your MFA Security Code',
+            subject: '🔐 UC-Suite: Password Recovery Code',
             html: `
                 <div style="font-family: 'Courier New', monospace; background-color: #050505; color: #39FF14; padding: 20px; border: 1px solid #39FF14;">
-                    <h2>ULTIMATE CRYPTO SUITE - AUTHENTICATION</h2>
+                    <h2>ULTIMATE CRYPTO SUITE - PASSWORD RECOVERY</h2>
                     <p style="color: #ffffff;">Your one-time security token is:</p>
                     <h1 style="letter-spacing: 5px; text-align: center; border: 1px dashed #39FF14; padding: 10px;">${otp}</h1>
                     <p style="font-size: 12px; color: #8b949e;">This code will expire in 5 minutes. If you did not request this, please secure your account.</p>
@@ -148,6 +163,44 @@ app.post('/api/auth/verify-otp', async (req, res) => {
     }
 });
 
+// RESET PASSWORD (Forgot Password flow: email OTP + new password)
+app.post('/api/auth/reset-password', async (req, res) => {
+    try {
+        const { email, otp, password } = req.body;
+        if (!email || !otp || !password) {
+            return res.status(400).json({ message: "Email, security code and new password are required" });
+        }
+
+        const db = mongoose.connection.db;
+
+        // Thibitisha OTP iliyotumwa kwenye email (inatumia mfumo uliopo wa otps)
+        const record = await db.collection('otps').findOne({ email });
+        if (!record || record.otp !== otp) {
+            return res.status(401).json({ success: false, message: "Invalid or expired security code" });
+        }
+
+        // Hakikisha account ipo kabla ya update
+        const user = await db.collection('users').findOne({ email });
+        if (!user) {
+            return res.status(404).json({ success: false, message: "Account not found" });
+        }
+
+        const hash = await bcrypt.hash(password, 10);
+        await db.collection('users').updateOne(
+            { email },
+            { $set: { password: hash, updatedAt: new Date() } }
+        );
+
+        // OTP inatumika mara moja tu (inakuwa batili baada ya kubadilisha password)
+        await db.collection('otps').deleteOne({ email });
+
+        res.json({ success: true, message: "Password updated successfully. You can now login." });
+    } catch (err) {
+        console.error("Reset Password Error:", err.message);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
 // REGISTER
 app.post('/api/auth/register', async (req, res) => {
     try {
@@ -159,7 +212,7 @@ app.post('/api/auth/register', async (req, res) => {
 
         const hash = await bcrypt.hash(password, 10);
 
-        await db.collection('users').insertOne({
+        const created = await db.collection('users').insertOne({
             username,
             email,
             password: hash,
@@ -167,7 +220,21 @@ app.post('/api/auth/register', async (req, res) => {
             createdAt: new Date()
         });
 
-        res.status(201).json({ message: "Registered successfully" });
+        const token = jwt.sign(
+            { userId: created.insertedId, role: 'FREE' },
+            JWT_SECRET,
+            { expiresIn: '24h' }
+        );
+
+        res.status(201).json({
+            message: "Registered successfully",
+            token,
+            user: {
+                username,
+                role: 'FREE',
+                email
+            }
+        });
 
     } catch (err) {
         res.status(500).json({ error: err.message });
