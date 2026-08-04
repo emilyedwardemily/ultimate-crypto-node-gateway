@@ -153,6 +153,11 @@ app.post('/api/auth/verify-otp', async (req, res) => {
         const record = await db.collection('otps').findOne({ email });
 
         if (record && record.otp === otp) {
+            const age = Date.now() - new Date(record.createdAt).getTime();
+            if (age > 5 * 60 * 1000) {
+                await db.collection('otps').deleteOne({ email });
+                return res.status(401).json({ success: false, message: "Security code expired. Request a new one." });
+            }
             await db.collection('otps').deleteOne({ email });
             res.json({ success: true, message: "OTP Verified" });
         } else {
@@ -177,6 +182,11 @@ app.post('/api/auth/reset-password', async (req, res) => {
         const record = await db.collection('otps').findOne({ email });
         if (!record || record.otp !== otp) {
             return res.status(401).json({ success: false, message: "Invalid or expired security code" });
+        }
+        const otpAge = Date.now() - new Date(record.createdAt).getTime();
+        if (otpAge > 5 * 60 * 1000) {
+            await db.collection('otps').deleteOne({ email });
+            return res.status(401).json({ success: false, message: "Security code expired. Request a new one." });
         }
 
         // Hakikisha account ipo kabla ya update
