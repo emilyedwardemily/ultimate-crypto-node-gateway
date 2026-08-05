@@ -1,6 +1,7 @@
 require('dotenv').config();
 
 const express = require('express');
+const crypto = require('crypto');
 const mongoose = require('mongoose');
 const cors = require('cors');
 const helmet = require('helmet');
@@ -36,6 +37,50 @@ const transporter = nodemailer.createTransport({
     greetingTimeout: 15000,
     socketTimeout: 20000
 });
+
+// --- TOTP (RFC 6238) helpers for authenticator-app MFA ---
+function base32Decode(input) {
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+    let bits = 0, value = 0, output = Buffer.alloc(0);
+    for (const ch of input.toUpperCase().replace(/=+$/, '')) {
+        const idx = alphabet.indexOf(ch);
+        if (idx === -1) continue;
+        value = (value << 5) | idx;
+        bits += 5;
+        if (bits >= 8) {
+            output = Buffer.concat([output, Buffer.from([(value >>> (bits - 8)) & 0xff])]);
+            bits -= 8;
+        }
+    }
+    return output;
+}
+
+function generateTotp(secret, timeStepSec = 30, digits = 6, counterOffset = 0) {
+    const key = base32Decode(secret);
+    const counter = Math.floor(Date.now() / 1000 / timeStepSec) + counterOffset;
+    const buf = Buffer.alloc(8);
+    buf.writeBigUInt64BE(BigInt(counter), 0);
+    const hmac = crypto.createHmac('sha1', key).update(buf).digest();
+    const offset = hmac[hmac.length - 1] & 0x0f;
+    const bin = ((hmac[offset] & 0x7f) << 24) | ((hmac[offset + 1] & 0xff) << 16)
+              | ((hmac[offset + 2] & 0xff) << 8) | (hmac[offset + 3] & 0xff);
+    return String(bin % Math.pow(10, digits)).padStart(digits, '0');
+}
+
+function verifyTotp(secret, code, window = 1) {
+    if (!secret || !code) return false;
+    for (let w = -window; w <= window; w++) {
+        if (generateTotp(secret, 30, 6, w) === code) return true;
+    }
+    return false;
+}
+
+function randomBase32Secret(len = 32) {
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+    let secret = '';
+    for (let i = 0; i < len; i++) secret += alphabet[Math.floor(Math.random() * alphabet.length)];
+    return secret;
+}
 
 // Check Mongo
 if (!rawMongoURI) {
@@ -83,6 +128,7 @@ app.use((req, res, next) => {
         '/api/auth/register', 
         '/api/auth/send-otp', 
         '/api/auth/verify-otp', 
+        '/api/auth/setup-totp', 
         '/api/auth/reset-password',
         '/status'
     ];
@@ -144,14 +190,14 @@ app.post('/api/auth/send-otp', async (req, res) => {
     }
 });
 
-// VERIFY OTP
+// VERIFY OTP (email OTP OR authenticator TOTP)
 app.post('/api/auth/verify-otp', async (req, res) => {
     try {
         const { email, otp } = req.body;
         const db = mongoose.connection.db;
 
+        // 1. Jaribu email OTP kwenye otps collection
         const record = await db.collection('otps').findOne({ email });
-
         if (record && record.otp === otp) {
             const age = Date.now() - new Date(record.createdAt).getTime();
             if (age > 5 * 60 * 1000) {
@@ -159,12 +205,47 @@ app.post('/api/auth/verify-otp', async (req, res) => {
                 return res.status(401).json({ success: false, message: "Security code expired. Request a new one." });
             }
             await db.collection('otps').deleteOne({ email });
-            res.json({ success: true, message: "OTP Verified" });
-        } else {
-            res.status(401).json({ success: false, message: "Invalid Security Code" });
+            return res.json({ success: true, message: "OTP Verified", method: "email" });
         }
+
+        // 2. Ikiwa si email OTP, jaribu authenticator TOTP (RFC 6238)
+        if (email && otp) {
+            const user = await db.collection('users').findOne({ email });
+            if (user && user.totpSecret && verifyTotp(user.totpSecret, String(otp))) {
+                return res.json({ success: true, message: "Authenticator Verified", method: "totp" });
+            }
+        }
+
+        return res.status(401).json({ success: false, message: "Invalid Security Code" });
     } catch (err) {
         res.status(500).json({ error: err.message });
+    }
+});
+
+// SETUP AUTHENTICATOR (TOTP enrollment) — generates secret + otpauth URI for the user
+app.post('/api/auth/setup-totp', async (req, res) => {
+    try {
+        const { email } = req.body;
+        if (!email) return res.status(400).json({ message: "Email required" });
+
+        const db = mongoose.connection.db;
+        const user = await db.collection('users').findOne({ email });
+        if (!user) return res.status(404).json({ success: false, message: "Account not found" });
+
+        const secret = randomBase32Secret(32);
+        const issuer = encodeURIComponent("UC-Suite PRO");
+        const account = encodeURIComponent(email);
+        const otpauth = `otpauth://totp/${issuer}:${account}?secret=${secret}&issuer=${issuer}&algorithm=SHA1&digits=6&period=30`;
+
+        await db.collection('users').updateOne(
+            { email },
+            { $set: { totpSecret: secret, totpEnrolledAt: new Date(), updatedAt: new Date() } }
+        );
+
+        res.json({ success: true, secret, otpauth, message: "Authenticator enrolled. Scan or enter the secret." });
+    } catch (err) {
+        console.error("Setup TOTP Error:", err.message);
+        res.status(500).json({ success: false, error: err.message });
     }
 });
 
