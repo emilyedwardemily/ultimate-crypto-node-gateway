@@ -130,10 +130,16 @@ app.use((req, res, next) => {
         '/api/auth/verify-otp', 
         '/api/auth/setup-totp', 
         '/api/auth/reset-password',
+        '/api/track/visit',
         '/status'
     ];
     
-    if (publicPaths.includes(req.path)) return next();
+    // Public visit beacon + JWT-protected admin/user routes (checked below by route middleware)
+    if (publicPaths.includes(req.path) ||
+        req.path.startsWith('/api/admin/') ||
+        req.path.startsWith('/api/user/')) {
+        return next();
+    }
 
     const key = req.header('x-api-key');
     if (!key || key !== API_SECRET) {
@@ -303,13 +309,16 @@ app.post('/api/auth/register', async (req, res) => {
 
         const hash = await bcrypt.hash(password, 10);
 
+        const now = new Date();
         const created = await db.collection('users').insertOne({
             username,
             email,
             password: hash,
             role: 'FREE',
-            createdAt: new Date()
+            createdAt: now
         });
+
+        void logAuthEvent('REGISTER', { _id: created.insertedId, username, email, role: 'FREE' }, req);
 
         const token = jwt.sign(
             { userId: created.insertedId, role: 'FREE' },
@@ -344,6 +353,13 @@ app.post('/api/auth/login', async (req, res) => {
         const match = await bcrypt.compare(password, user.password);
         if (!match) return res.status(401).json({ message: "Wrong password" });
 
+        await db.collection('users').updateOne(
+            { _id: user._id },
+            { $set: { lastLoginAt: new Date() } }
+        ).catch(() => {});
+
+        void logAuthEvent('LOGIN', user, req);
+
         const token = jwt.sign(
             { userId: user._id, role: user.role },
             JWT_SECRET,
@@ -361,6 +377,402 @@ app.post('/api/auth/login', async (req, res) => {
 
     } catch (err) {
         res.status(500).json({ error: err.message });
+    }
+});
+
+// --- VISITOR TRACKING, PROFILES & ADMIN ANALYTICS (JWT-protected for private data) ---
+const VISIT_RATE_WINDOW_MS = 5 * 60 * 1000;
+const VISIT_RATE_MAX = 60;
+const visitRateBuckets = new Map();
+let analyticsIndexesReady = false;
+
+function cleanText(value, maxLen) {
+    return String(value == null ? '' : value)
+        .replace(/[\u0000-\u001f\u007f]/g, ' ')
+        .trim()
+        .slice(0, maxLen || 200);
+}
+
+function escapeRegExp(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function getClientIp(req) {
+    const fwd = req.headers['x-forwarded-for'];
+    if (fwd) return String(fwd).split(',')[0].trim().slice(0, 64);
+    return String(req.ip || (req.socket && req.socket.remoteAddress) || '').slice(0, 64);
+}
+
+function describeDevice(userAgent) {
+    const ua = String(userAgent || '');
+    let os = 'Unknown OS';
+    if (/windows/i.test(ua)) os = 'Windows';
+    else if (/android/i.test(ua)) os = 'Android';
+    else if (/iphone|ipad|ipod/i.test(ua)) os = 'iOS';
+    else if (/mac os x|macintosh/i.test(ua)) os = 'macOS';
+    else if (/linux/i.test(ua)) os = 'Linux';
+
+    let browser = 'Unknown Browser';
+    if (/edg\//i.test(ua)) browser = 'Edge';
+    else if (/opr\/|opera/i.test(ua)) browser = 'Opera';
+    else if (/firefox\//i.test(ua)) browser = 'Firefox';
+    else if (/chrome\/|chromium\//i.test(ua)) browser = 'Chrome';
+    else if (/safari\//i.test(ua)) browser = 'Safari';
+
+    let type = 'Desktop';
+    if (/mobile|iphone|ipod|android.*mobile/i.test(ua)) type = 'Mobile';
+    else if (/ipad|tablet|android/i.test(ua)) type = 'Tablet';
+    return { os, browser, type, label: browser + ' · ' + os + (type !== 'Desktop' ? ' (' + type + ')' : '') };
+}
+
+function toUserObjectId(rawId) {
+    try {
+        const str = String(rawId || '');
+        if (!/^[0-9a-fA-F]{24}$/.test(str)) return null;
+        return new mongoose.Types.ObjectId(str);
+    } catch (e) {
+        return null;
+    }
+}
+
+function getAuthTokenFromReq(req) {
+    const header = String(req.headers.authorization || '');
+    const m = header.match(/^Bearer\s+(.+)$/i);
+    return m ? m[1].trim() : '';
+}
+
+async function resolveTokenUser(token) {
+    if (!token) return null;
+    try {
+        const decoded = jwt.verify(token, JWT_SECRET);
+        const db = mongoose.connection.db;
+        if (!db || !decoded || !decoded.userId) return null;
+        const oid = toUserObjectId(decoded.userId);
+        if (!oid) return null;
+        const user = await db.collection('users').findOne({ _id: oid });
+        return user || null;
+    } catch (e) {
+        return null;
+    }
+}
+
+async function requireAuth(req, res, next) {
+    const user = await resolveTokenUser(getAuthTokenFromReq(req));
+    if (!user) return res.status(401).json({ error: 'Valid session token required.' });
+    req.authUser = user;
+    next();
+}
+
+async function requireAdmin(req, res, next) {
+    const user = await resolveTokenUser(getAuthTokenFromReq(req));
+    if (!user) return res.status(401).json({ error: 'Valid session token required.' });
+    if (user.role !== 'ADMIN') return res.status(403).json({ error: 'Admin role required.' });
+    req.authUser = user;
+    next();
+}
+
+function checkVisitRateLimit(ip) {
+    const now = Date.now();
+    const list = (visitRateBuckets.get(ip) || []).filter(t => now - t < VISIT_RATE_WINDOW_MS);
+    if (list.length >= VISIT_RATE_MAX) {
+        visitRateBuckets.set(ip, list);
+        return false;
+    }
+    list.push(now);
+    visitRateBuckets.set(ip, list);
+    if (visitRateBuckets.size > 20000) {
+        for (const [key, val] of visitRateBuckets) {
+            if (!val.length || now - val[val.length - 1] >= VISIT_RATE_WINDOW_MS) visitRateBuckets.delete(key);
+        }
+    }
+    return true;
+}
+
+function ensureAnalyticsIndexes(db) {
+    if (analyticsIndexesReady) return;
+    analyticsIndexesReady = true;
+    Promise.allSettled([
+        db.collection('site_visits').createIndex({ createdAt: -1 }),
+        db.collection('site_visits').createIndex({ kind: 1, createdAt: -1 }),
+        db.collection('site_visits').createIndex({ createdAt: 1 }, { expireAfterSeconds: 90 * 24 * 60 * 60 }),
+        db.collection('auth_events').createIndex({ createdAt: -1 }),
+        db.collection('auth_events').createIndex({ createdAt: 1 }, { expireAfterSeconds: 180 * 24 * 60 * 60 })
+    ]).catch(() => {});
+}
+
+async function logAuthEvent(type, user, req) {
+    try {
+        const db = mongoose.connection.db;
+        if (!db) return;
+        void ensureAnalyticsIndexes(db);
+        const ua = req.headers['user-agent'];
+        await db.collection('auth_events').insertOne({
+            type: type,
+            userId: String(user._id || user.insertedId || ''),
+            username: cleanText(user.username, 60),
+            email: cleanText(user.email, 120),
+            role: cleanText(user.role || 'FREE', 20),
+            ip: getClientIp(req),
+            device: describeDevice(ua).label,
+            createdAt: new Date()
+        });
+    } catch (e) {
+        console.warn('Auth event log warning:', e.message);
+    }
+}
+
+function serializeProfile(u) {
+    const p = (u && u.profile) || {};
+    return {
+        username: u.username || '',
+        email: u.email || '',
+        role: u.role || 'FREE',
+        displayName: cleanText(p.displayName || u.username || '', 60),
+        bio: cleanText(p.bio || '', 280),
+        avatarColor: /^#[0-9a-fA-F]{6}$/.test(p.avatarColor || '') ? p.avatarColor : '#10b981',
+        createdAt: u.createdAt || null,
+        lastLoginAt: u.lastLoginAt || null,
+        updatedAt: p.updatedAt || u.updatedAt || null,
+        totpEnabled: Boolean(u.totpSecret)
+    };
+}
+
+// PUBLIC VISIT BEACON — anyone opening the site is logged; logged-in users get kind='auth'
+app.post('/api/track/visit', async (req, res) => {
+    try {
+        const db = mongoose.connection.db;
+        if (!db) return res.status(503).json({ error: 'Database not connected' });
+
+        const ip = getClientIp(req);
+        if (!checkVisitRateLimit(ip)) {
+            return res.status(429).json({ error: 'Too many visit requests, please slow down.' });
+        }
+
+        void ensureAnalyticsIndexes(db);
+
+        const body = req.body || {};
+        let visitorId = cleanText(body.visitorId, 80);
+        if (!/^[A-Za-z0-9_-]{8,80}$/.test(visitorId)) visitorId = crypto.randomUUID();
+        const page = cleanText(body.page || '/', 180) || '/';
+        const referrer = cleanText(body.referrer || '', 250);
+        const ua = req.headers['user-agent'];
+        const user = await resolveTokenUser(getAuthTokenFromReq(req));
+        const now = new Date();
+
+        const doc = {
+            kind: user ? 'auth' : 'anon',
+            visitorId: visitorId,
+            userId: user ? String(user._id) : null,
+            username: user ? cleanText(user.username, 60) : null,
+            email: user ? cleanText(user.email, 120) : null,
+            role: user ? cleanText(user.role || 'FREE', 20) : null,
+            page: page,
+            referrer: referrer,
+            ip: ip,
+            device: describeDevice(ua).label,
+            userAgent: cleanText(ua, 250),
+            createdAt: now
+        };
+
+        await db.collection('site_visits').insertOne(doc);
+        return res.status(201).json({ ok: true, kind: doc.kind, recordedAt: now.toISOString() });
+    } catch (err) {
+        console.error('Track visit error:', err.message);
+        return res.status(500).json({ error: 'Could not record visit' });
+    }
+});
+
+// CURRENT USER PROFILE (USER OR ADMIN)
+app.get('/api/user/profile', requireAuth, async (req, res) => {
+    return res.json({ ok: true, profile: serializeProfile(req.authUser) });
+});
+
+app.post('/api/user/profile', requireAuth, async (req, res) => {
+    try {
+        const db = mongoose.connection.db;
+        const body = req.body || {};
+        const displayName = cleanText(body.displayName, 60);
+        const bio = cleanText(body.bio, 280);
+        const avatarColor = /^#[0-9a-fA-F]{6}$/.test(body.avatarColor || '') ? body.avatarColor : '#10b981';
+
+        const profile = {
+            displayName: displayName || cleanText(req.authUser.username || '', 60),
+            bio: bio,
+            avatarColor: avatarColor,
+            updatedAt: new Date()
+        };
+
+        await db.collection('users').updateOne(
+            { _id: req.authUser._id },
+            { $set: { profile: profile, updatedAt: profile.updatedAt } }
+        );
+
+        return res.json({ ok: true, profile: serializeProfile(Object.assign({}, req.authUser, { profile })) });
+    } catch (err) {
+        console.error('Update profile error:', err.message);
+        return res.status(500).json({ error: 'Could not update profile' });
+    }
+});
+
+// ADMIN SUMMARY CARDS
+app.get('/api/admin/summary', requireAdmin, async (req, res) => {
+    try {
+        const db = mongoose.connection.db;
+        const now = Date.now();
+        const since24h = new Date(now - 24 * 60 * 60 * 1000);
+        const since7d = new Date(now - 7 * 24 * 60 * 60 * 1000);
+        const since15m = new Date(now - 15 * 60 * 1000);
+        const visitsCol = db.collection('site_visits');
+        const usersCol = db.collection('users');
+
+        const [totalUsers, newUsers24h, newUsers7d, anonVisits, authVisits, visits24h, anonIds, authIds, activeIds] = await Promise.all([
+            usersCol.countDocuments({}),
+            usersCol.countDocuments({ createdAt: { $gte: since24h } }),
+            usersCol.countDocuments({ createdAt: { $gte: since7d } }),
+            visitsCol.countDocuments({ kind: 'anon' }),
+            visitsCol.countDocuments({ kind: 'auth' }),
+            visitsCol.countDocuments({ createdAt: { $gte: since24h } }),
+            visitsCol.distinct('visitorId', { kind: 'anon' }),
+            visitsCol.distinct('userId', { kind: 'auth' }),
+            visitsCol.distinct('visitorId', { createdAt: { $gte: since15m } })
+        ]);
+
+        return res.json({
+            ok: true,
+            summary: {
+                totalUsers,
+                newUsers24h,
+                newUsers7d,
+                anonVisits,
+                uniqueAnonVisitors: anonIds.length,
+                authVisits,
+                uniqueAuthUsers: authIds.filter(Boolean).length,
+                visits24h,
+                activeVisitors15m: activeIds.length
+            }
+        });
+    } catch (err) {
+        console.error('Admin summary error:', err.message);
+        return res.status(500).json({ error: 'Could not load summary' });
+    }
+});
+
+// ADMIN REGISTERED USERS LIST (passwords and TOTP secrets NEVER returned)
+app.get('/api/admin/users', requireAdmin, async (req, res) => {
+    try {
+        const db = mongoose.connection.db;
+        const q = cleanText(req.query.q, 80);
+        const role = cleanText(req.query.role, 20);
+        const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 150, 1), 500);
+        const skip = Math.max(parseInt(req.query.skip, 10) || 0, 0);
+
+        const filter = {};
+        if (q) {
+            const rx = new RegExp(escapeRegExp(q), 'i');
+            filter.$or = [{ username: rx }, { email: rx }];
+        }
+        if (role && role !== 'ALL') filter.role = role;
+
+        const col = db.collection('users');
+        const [total, docs] = await Promise.all([
+            col.countDocuments(filter),
+            col.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray()
+        ]);
+
+        const users = docs.map(u => ({
+            id: String(u._id),
+            username: u.username || '',
+            email: u.email || '',
+            role: u.role || 'FREE',
+            createdAt: u.createdAt || null,
+            lastLoginAt: u.lastLoginAt || null,
+            totpEnabled: Boolean(u.totpSecret),
+            displayName: (u.profile && u.profile.displayName) || '',
+            bio: (u.profile && u.profile.bio) || '',
+            avatarColor: (u.profile && u.profile.avatarColor) || '#10b981'
+        }));
+
+        return res.json({ ok: true, total, users });
+    } catch (err) {
+        console.error('Admin users error:', err.message);
+        return res.status(500).json({ error: 'Could not load users' });
+    }
+});
+
+// ADMIN VISIT LOGS — kind=anon (viewed only) vs kind=auth (logged in) are kept separate
+app.get('/api/admin/visits', requireAdmin, async (req, res) => {
+    try {
+        const db = mongoose.connection.db;
+        const kind = cleanText(req.query.kind, 10);
+        const q = cleanText(req.query.q, 80);
+        const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 150, 1), 500);
+        const skip = Math.max(parseInt(req.query.skip, 10) || 0, 0);
+
+        const filter = {};
+        if (kind === 'anon' || kind === 'auth') filter.kind = kind;
+        if (q) {
+            const rx = new RegExp(escapeRegExp(q), 'i');
+            filter.$or = [{ visitorId: rx }, { username: rx }, { email: rx }, { ip: rx }, { page: rx }];
+        }
+
+        const col = db.collection('site_visits');
+        const [total, docs] = await Promise.all([
+            col.countDocuments(filter),
+            col.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray()
+        ]);
+
+        const visits = docs.map(d => ({
+            id: String(d._id),
+            kind: d.kind || 'anon',
+            visitorId: d.visitorId || '',
+            username: d.username || null,
+            email: d.email || null,
+            role: d.role || null,
+            page: d.page || '/',
+            referrer: d.referrer || '',
+            ip: d.ip || '',
+            device: d.device || '',
+            createdAt: d.createdAt || null
+        }));
+
+        return res.json({ ok: true, total, visits });
+    } catch (err) {
+        console.error('Admin visits error:', err.message);
+        return res.status(500).json({ error: 'Could not load visits' });
+    }
+});
+
+// ADMIN REGISTRATION & LOGIN EVENT TIMELINE
+app.get('/api/admin/auth-events', requireAdmin, async (req, res) => {
+    try {
+        const db = mongoose.connection.db;
+        const type = cleanText(req.query.type, 20);
+        const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 100, 1), 300);
+
+        const filter = {};
+        if (type === 'REGISTER' || type === 'LOGIN') filter.type = type;
+
+        const docs = await db.collection('auth_events')
+            .find(filter)
+            .sort({ createdAt: -1 })
+            .limit(limit)
+            .toArray();
+
+        const events = docs.map(e => ({
+            id: String(e._id),
+            type: e.type || '',
+            username: e.username || '',
+            email: e.email || '',
+            role: e.role || '',
+            ip: e.ip || '',
+            device: e.device || '',
+            createdAt: e.createdAt || null
+        }));
+
+        return res.json({ ok: true, total: events.length, events });
+    } catch (err) {
+        console.error('Admin auth events error:', err.message);
+        return res.status(500).json({ error: 'Could not load auth events' });
     }
 });
 
